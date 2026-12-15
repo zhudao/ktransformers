@@ -59,6 +59,11 @@ static const bool _is_plain_ = false;
 #include "operators/amx/sft_moe.hpp"
 #include "operators/moe-sft-tp.hpp"
 #endif
+#if defined(KT_ARM_SFT)
+#include "operators/amx/bf16-moe.hpp"
+#include "operators/amx/sft_moe.hpp"
+#include "operators/moe-sft-tp.hpp"
+#endif
 // AVX2 backends — always available on x86_64 (no AMX/AVX512 dependency)
 #if defined(__x86_64__)
 #include "operators/avx2/bf16-moe.hpp"
@@ -264,7 +269,7 @@ class MOEBindings {
   };
 };
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(KT_ARM_SFT)
 template <class T>
 class MOESFTBindings {
  public:
@@ -455,7 +460,7 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
         self.set_base_weight_pointers((void*)gate, (void*)up, (void*)down);
       });
 }
-#endif  // defined(__x86_64__)
+#endif  // SFT bindings
 
 template <typename MoeTP>
 void bind_moe_module(py::module_& moe_module, const char* name) {
@@ -482,6 +487,55 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
       .def("warm_up", &MoeClass::warm_up)
       .def("load_weights", &MoeClass::load_weights)
       .def("forward", &MoeClass::forward_binding);
+
+#if defined(KTRANSFORMERS_USE_ASCEND_NPU)
+  // Pure C++ Ascend graph host callback: enqueues aclrtLaunchCallback(ACL_CALLBACK_BLOCK)
+  // directly on the captured stream so graph replay invokes MoeClass::forward() on the ACL
+  // report thread with zero Python GIL acquisition, zero TaskQueue thread-hop, and zero
+  // per-token heap allocations. Caller must have already subscribed the stream to a report
+  // thread (e.g. via torch_npu.npu._subscribe_report).
+  struct AscendGraphDirectContext {
+    std::shared_ptr<MoeClass> moe;
+    int* qlen_ptr;
+    int k;
+    const int64_t* expert_ids;
+    const float* weights;
+    const void* input;
+    void* output;
+  };
+  auto ascend_direct_cb = +[](void* user_data) {
+    auto* ctx = static_cast<AscendGraphDirectContext*>(user_data);
+    ctx->moe->forward(ctx->qlen_ptr, ctx->k, ctx->expert_ids, ctx->weights, ctx->input, ctx->output, false);
+  };
+  moe_cls.def(
+      "launch_ascend_graph_forward",
+      [ascend_direct_cb](std::shared_ptr<MoeClass> moe, intptr_t stream_handle, intptr_t qlen_ptr, int k,
+                         intptr_t expert_ids, intptr_t weights, intptr_t input, intptr_t output,
+                         py::list callback_owners, py::tuple buffer_owners) {
+        auto ctx = std::make_unique<AscendGraphDirectContext>(AscendGraphDirectContext{
+            std::move(moe),
+            reinterpret_cast<int*>(qlen_ptr),
+            k,
+            reinterpret_cast<const int64_t*>(expert_ids),
+            reinterpret_cast<const float*>(weights),
+            reinterpret_cast<const void*>(input),
+            reinterpret_cast<void*>(output),
+        });
+        AscendGraphDirectContext* raw = ctx.get();
+        py::capsule owner(raw, [](void* ptr) { delete static_cast<AscendGraphDirectContext*>(ptr); });
+        ctx.release();
+        // Capture owns both the context and its pinned storage before ACL sees the raw pointer.
+        callback_owners.append(py::make_tuple(owner, buffer_owners));
+        aclError err = aclrtLaunchCallback(ascend_direct_cb, raw, ACL_CALLBACK_BLOCK,
+                                           reinterpret_cast<aclrtStream>(stream_handle));
+        if (err != ACL_SUCCESS) {
+          throw std::runtime_error("aclrtLaunchCallback(ACL_CALLBACK_BLOCK) failed with code " +
+                                   std::to_string(static_cast<int>(err)));
+        }
+      },
+      py::arg("stream_handle"), py::arg("qlen_ptr"), py::arg("k"), py::arg("expert_ids"), py::arg("weights"),
+      py::arg("input"), py::arg("output"), py::arg("callback_owners"), py::arg("buffer_owners"));
+#endif
 
   if constexpr (requires(MoeClass& instance) {
                   instance.profile_snapshot();
@@ -559,9 +613,19 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 }
 
 PYBIND11_MODULE(kt_kernel_ext, m) {
+#if defined(KT_ARM_SFT)
+  kt::arm::require_sft_isa();
+#endif
   m.def("_bf16_sumsq_ptr", &bf16_sumsq_ptr, py::arg("data_ptr"), py::arg("numel"),
         py::call_guard<py::gil_scoped_release>());
-#if defined(HAVE_AMX)
+#if defined(KT_ARM_SFT)
+#if defined(KT_ARM_SFT_NEON)
+  m.attr("__cpu_variant__") = "arm_neon";
+#else
+  m.attr("__cpu_variant__") = "arm_sve_bf16";
+#endif
+  m.attr("__int8_kernel__") = "unsupported";
+#elif defined(HAVE_AMX)
   m.attr("__cpu_variant__") = "amx";
   m.attr("__int8_kernel__") = "amx-int8";
 #elif defined(__AVX512BF16__) && defined(__AVX512VNNI__)
@@ -668,7 +732,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def(py::init<int>())
       .def(py::init<WorkerPoolConfig>())
       .def("submit", &CPUInfer::submit)
-      .def("sync", &CPUInfer::sync, py::arg("allow_n_pending") = 0)
+      .def("sync", &CPUInfer::sync, py::arg("allow_n_pending") = 0, py::call_guard<py::gil_scoped_release>())
       .def_readwrite("backend_", &CPUInfer::backend_)
 #ifndef KTRANSFORMERS_CPU_ONLY
       .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
@@ -967,6 +1031,17 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   py::class_<MoE_Interface, std::shared_ptr<MoE_Interface>>(moe_module, "MoE_Interface");
 
   bind_moe_module<LLAMA_MOE_TP>(moe_module, "MOE");
+
+#if defined(KT_ARM_SFT)
+  bind_moe_sft_module<AMX_SFT_MOE_TP<amx::GemmKernel224MXFP4SmallKGroup, AMX_FP4_MOE_TP>>(moe_module, "MXFP4_SFT_MOE");
+  bind_moe_sft_module<AMX_SFT_MOE_TP<amx::GemmKernel224BF16, AMX_BF16_MOE_TP>>(moe_module, "ARM_BF16_SFT_MOE");
+  bind_moe_sft_module<AMX_SFT_MOE_TP<amx::GemmKernel224BF16, AMX_BF16_MOE_TP, true>>(moe_module,
+                                                                                     "ARM_BF16_SFT_MOE_SkipLoRA");
+#if !defined(KT_ARM_SFT_NEON)
+  moe_module.attr("SVE_BF16_SFT_MOE") = moe_module.attr("ARM_BF16_SFT_MOE");
+  moe_module.attr("SVE_BF16_SFT_MOE_SkipLoRA") = moe_module.attr("ARM_BF16_SFT_MOE_SkipLoRA");
+#endif
+#endif
 
 #if defined(__x86_64__) && defined(USE_AMX_AVX_KERNEL)
   bind_moe_module<AMX_MOE_TP<amx::GemmKernel224Int8>>(moe_module, "AMXInt8_MOE");
